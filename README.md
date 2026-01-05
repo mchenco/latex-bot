@@ -22,12 +22,13 @@ A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX
 
 **Compilation Flow:**
 1. GitHub sends a webhook when a PR is opened/updated or `/latex compile` is commented
-2. Worker validates the webhook signature and spawns a sandbox
-3. Sandbox clones the PR branch and identifies changed `.tex` files
-4. Compiles with pdflatex (runs twice for cross-references)
-5. Auto-installs missing packages via tlmgr if needed
-6. Commits generated PDF to `.latex-bot-output/` in the PR branch
-7. Posts/updates a comment with compilation status and download links
+2. Worker validates the webhook signature and checks for `.tex` file changes
+3. If `.tex` files found (or manual trigger), spawns a sandbox
+4. Sandbox clones the PR branch and identifies changed `.tex` files
+5. Compiles with pdflatex (runs twice for cross-references)
+6. Auto-installs missing packages via tlmgr if needed
+7. Commits generated PDF to `.latex-bot-output/` in the PR branch
+8. Posts/updates a comment with compilation status and download links
 
 ## Setup
 
@@ -98,11 +99,13 @@ In your GitHub repository:
 ### Automatic Compilation
 
 The bot automatically compiles LaTeX when:
-- A PR is opened
-- A PR is reopened
-- New commits are pushed to a PR (unless the last commit was made by the bot itself)
+- A PR is opened with `.tex` file changes
+- A PR is reopened with `.tex` file changes
+- New commits with `.tex` changes are pushed to a PR
 
-**Note:** The bot won't retrigger after committing a PDF to prevent infinite loops.
+**Note:** The bot silently skips if:
+- No `.tex` files are changed in the PR
+- The last commit was made by the bot itself (prevents infinite loops)
 
 ### Manual Compilation
 

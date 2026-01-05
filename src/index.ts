@@ -414,6 +414,16 @@ async function handleLatexCompilation(
         }
       }
 
+      // Get list of changed files in this PR (security: only compile files in PR)
+      const changedFiles = await getChangedFiles(repoFullName, prNumber, env);
+      const texFilesChanged = changedFiles.filter(f => f.endsWith('.tex'));
+
+      // For automatic triggers, silently skip if no .tex files in PR
+      if (!isManualTrigger && !targetFile && texFilesChanged.length === 0) {
+        // No .tex files in this PR, nothing to compile
+        return;
+      }
+
       // Only post initial comment if we're actually going to compile
       commentId = await postGitHubComment(
         repoFullName,
@@ -421,10 +431,6 @@ async function handleLatexCompilation(
         '🔄 LaTeX compilation started...',
         env
       );
-
-      // Get list of changed files in this PR (security: only compile files in PR)
-      const changedFiles = await getChangedFiles(repoFullName, prNumber, env);
-      const texFilesChanged = changedFiles.filter(f => f.endsWith('.tex'));
 
       // Select which file to compile
       let fileToCompile: string | null = null;
