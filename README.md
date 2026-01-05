@@ -26,9 +26,9 @@ A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX
 
 ### Prerequisites
 
-- Cloudflare account (free tier works)
+- Cloudflare Workers Paid plan (Containers require paid plan)
 - GitHub repository with LaTeX files
-- GitHub Personal Access Token or GitHub App
+- GitHub Personal Access Token
 
 ### 1. Clone and Install
 
@@ -40,32 +40,35 @@ npm install
 
 ### 2. Configure GitHub Access
 
-Create a GitHub Personal Access Token with these permissions:
-- `contents: write` (to commit PDFs)
-- `pull_requests: write` (to comment on PRs)
-- `metadata: read` (to read repo info)
+Create a GitHub Personal Access Token:
 
-Or create a GitHub App with the same permissions.
+**For Fine-Grained Tokens:**
+- Repository access: Select repositories
+- Permissions:
+  - Contents: Read and write
+  - Pull requests: Read and write
+  - Metadata: Read-only
+
+**For Classic Tokens:**
+- Select scope: `repo` (Full control of private repositories)
 
 ### 3. Set Secrets
 
 ```bash
 # Set your GitHub token
-wrangler secret put GITHUB_TOKEN
+npx wrangler secret put GITHUB_TOKEN
 
-# Generate and set a webhook secret
-wrangler secret put GITHUB_WEBHOOK_SECRET
-```
-
-The webhook secret can be any random string. Example:
-```bash
+# Generate a random webhook secret
 openssl rand -hex 32
+
+# Set the webhook secret (use the output from above)
+npx wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
 ### 4. Deploy
 
 ```bash
-npm run deploy
+npx wrangler deploy
 ```
 
 The first deployment will build the Docker image with LaTeX (~2-3 minutes). Note your Worker URL from the output.
@@ -94,16 +97,25 @@ The bot automatically compiles LaTeX when:
 
 ### Manual Compilation
 
-Comment on any PR:
+Comment on any PR with either:
 
+**Slash command:**
 ```
 /latex compile
 ```
 
-To compile a specific file:
+**Mention the bot:**
+```
+@latex-bot compile
+```
 
+To compile a specific file:
 ```
 /latex compile path/to/file.tex
+```
+or
+```
+@latex-bot compile path/to/file.tex
 ```
 
 ### Output
@@ -138,7 +150,7 @@ The bot looks for .tex files containing `\documentclass` (main documents). If mu
 ## Local Development
 
 ```bash
-npm run dev
+npx wrangler dev
 ```
 
 Test the webhook locally:

@@ -167,6 +167,19 @@ function sanitizePath(path: string): string {
   return path.replace(/[;&|`$(){}[\]<>]/g, '');
 }
 
+// Sanitize git references (branch names, etc) to prevent command injection
+function sanitizeGitRef(ref: string): string {
+  // Only allow alphanumeric, hyphens, underscores, slashes, dots
+  // This is safe for git branch names and prevents shell metacharacters
+  return ref.replace(/[^a-zA-Z0-9\-_/.]/g, '');
+}
+
+// Sanitize package names for tlmgr
+function sanitizePackageName(pkg: string): string {
+  // Only allow alphanumeric, hyphens, dots (standard package naming)
+  return pkg.replace(/[^a-zA-Z0-9\-.]/g, '');
+}
+
 // Compile LaTeX file to PDF
 async function compileLatex(
   sandbox: any,
@@ -190,7 +203,7 @@ async function compileLatex(
   // Check for missing packages
   const missingPackageMatch = result1.stderr.match(/LaTeX Error: File `([^']+)' not found/);
   if (missingPackageMatch) {
-    const missingPackage = missingPackageMatch[1].replace('.sty', '');
+    const missingPackage = sanitizePackageName(missingPackageMatch[1].replace('.sty', ''));
     logs += `\n\n🔧 Attempting to install missing package: ${missingPackage}\n`;
 
     // Try to install the package
@@ -240,11 +253,15 @@ async function commitPdfToBranch(
   fileName: string,
   headRef: string
 ): Promise<string> {
+  // Sanitize inputs
+  const safeHeadRef = sanitizeGitRef(headRef);
+  const safeFileName = sanitizePath(fileName);
+
   // Create output directory
   await sandbox.exec(`mkdir -p ${repoPath}/.latex-bot-output`);
 
   // Copy PDF to output directory
-  const outputPath = `${repoPath}/.latex-bot-output/${fileName}`;
+  const outputPath = `${repoPath}/.latex-bot-output/${safeFileName}`;
   await sandbox.exec(`cp ${pdfPath} ${outputPath}`);
 
   // Configure git
@@ -252,11 +269,11 @@ async function commitPdfToBranch(
   await sandbox.exec(`cd ${repoPath} && git config user.email "latex-bot@users.noreply.github.com"`);
 
   // Add and commit
-  await sandbox.exec(`cd ${repoPath} && git add .latex-bot-output/${fileName}`);
-  await sandbox.exec(`cd ${repoPath} && git commit -m "Add compiled PDF: ${fileName}"`);
+  await sandbox.exec(`cd ${repoPath} && git add .latex-bot-output/${safeFileName}`);
+  await sandbox.exec(`cd ${repoPath} && git commit -m "Add compiled PDF: ${safeFileName}"`);
 
   // Push to remote (credentials already configured globally)
-  const pushResult = await sandbox.exec(`cd ${repoPath} && git push origin HEAD:${headRef}`);
+  const pushResult = await sandbox.exec(`cd ${repoPath} && git push origin HEAD:${safeHeadRef}`);
 
   if (!pushResult.success) {
     throw new Error(`Failed to push PDF: ${pushResult.stderr}`);
@@ -306,6 +323,10 @@ async function handleLatexCompilation(
     headSha = prData.head.sha;
   }
 
+  // Sanitize git inputs to prevent command injection
+  const safeHeadRef = sanitizeGitRef(headRef);
+  const safeCloneUrl = cloneUrl; // GitHub URLs are safe, already validated by webhook signature
+
   // Post initial comment and get its ID
   const commentId = await postGitHubComment(
     repoFullName,
@@ -333,11 +354,11 @@ async function handleLatexCompilation(
 
       if (checkRepo.stdout.includes('exists')) {
         // Repo exists, fetch and reset to latest
-        await sandbox.exec(`cd ${repoPath} && git fetch origin ${headRef}`);
-        await sandbox.exec(`cd ${repoPath} && git reset --hard origin/${headRef}`);
+        await sandbox.exec(`cd ${repoPath} && git fetch origin ${safeHeadRef}`);
+        await sandbox.exec(`cd ${repoPath} && git reset --hard origin/${safeHeadRef}`);
       } else {
         // Clone fresh
-        await sandbox.exec(`git clone --depth 1 --branch ${headRef} ${cloneUrl} ${repoPath}`);
+        await sandbox.exec(`git clone --depth 1 --branch ${safeHeadRef} ${safeCloneUrl} ${repoPath}`);
       }
 
       // Check if the latest commit was made by the bot (prevent infinite loop)
@@ -433,7 +454,7 @@ async function handleLatexCompilation(
         repoPath,
         compileResult.pdfPath!,
         pdfFileName,
-        headRef
+        safeHeadRef
       );
 
       // Generate download link
