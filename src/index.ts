@@ -81,7 +81,7 @@ async function postGitHubComment(
   repoFullName: string,
   prNumber: number,
   comment: string,
-  githubToken: string
+  env: Env
 ): Promise<number> {
   const [owner, repo] = repoFullName.split('/');
   const url = `https://api.github.com/repos/${owner}/${repo}/issues/${prNumber}/comments`;
@@ -89,7 +89,7 @@ async function postGitHubComment(
   const response = await fetch(url, {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${githubToken}`,
+      'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
       'Accept': 'application/vnd.github+json',
       'User-Agent': 'latex-bot',
       'Content-Type': 'application/json'
@@ -106,7 +106,7 @@ async function updateGitHubComment(
   repoFullName: string,
   commentId: number,
   comment: string,
-  githubToken: string
+  env: Env
 ): Promise<void> {
   const [owner, repo] = repoFullName.split('/');
   const url = `https://api.github.com/repos/${owner}/${repo}/issues/comments/${commentId}`;
@@ -114,7 +114,7 @@ async function updateGitHubComment(
   await fetch(url, {
     method: 'PATCH',
     headers: {
-      'Authorization': `Bearer ${githubToken}`,
+      'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
       'Accept': 'application/vnd.github+json',
       'User-Agent': 'latex-bot',
       'Content-Type': 'application/json'
@@ -123,25 +123,51 @@ async function updateGitHubComment(
   });
 }
 
-// Find .tex files and detect main documents
-async function findTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
-  const result = await sandbox.exec(`find ${repoPath} -name "*.tex" -type f`);
-  if (!result.success || !result.stdout.trim()) {
-    return [];
-  }
+// Get list of changed files in PR
+async function getChangedFiles(
+  repoFullName: string,
+  prNumber: number,
+  env: Env
+): Promise<string[]> {
+  const [owner, repo] = repoFullName.split('/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/files`;
 
-  const texFiles = result.stdout.trim().split('\n');
-  const mainDocs: string[] = [];
+  const response = await fetch(url, {
+    headers: {
+      'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'latex-bot'
+    }
+  });
 
-  // Check each file for \documentclass (indicates main document)
+  const files = await response.json() as any[];
+  return files.map(f => f.filename);
+}
+
+// Find .tex files in PR changes only (security: don't compile arbitrary repo files)
+async function findTexFilesInPR(
+  sandbox: any,
+  repoPath: string,
+  changedFiles: string[]
+): Promise<string[]> {
+  const texFilesInPR: string[] = [];
+
+  // Only check .tex files that were changed in this PR
+  const texFiles = changedFiles.filter(f => f.endsWith('.tex'));
+
   for (const file of texFiles) {
-    const content = await sandbox.readFile(file);
-    if (content.content.includes('\\documentclass')) {
-      mainDocs.push(file);
+    const fullPath = `${repoPath}/${file}`;
+    try {
+      // Just check if file exists - no need to filter by \documentclass
+      await sandbox.readFile(fullPath);
+      texFilesInPR.push(fullPath);
+    } catch (e) {
+      // File might not exist or be readable, skip it
+      continue;
     }
   }
 
-  return mainDocs;
+  return texFilesInPR;
 }
 
 // Detect main document from list of candidates
@@ -325,18 +351,16 @@ async function handleLatexCompilation(
 
   // Sanitize git inputs to prevent command injection
   const safeHeadRef = sanitizeGitRef(headRef);
-  const safeCloneUrl = cloneUrl; // GitHub URLs are safe, already validated by webhook signature
 
-  // Post initial comment and get its ID
-  const commentId = await postGitHubComment(
-    repoFullName,
-    prNumber,
-    '🔄 LaTeX compilation started...',
-    env.GITHUB_TOKEN
-  );
+  const isManualTrigger = !isPREvent; // Manual trigger is when it's NOT a PR event (it's a comment)
+
+  // Create authenticated clone URL
+  // Note: Token will appear in sandbox logs (visible via wrangler tail to bot owner only)
+  const cloneUrlWithToken = cloneUrl.replace('https://github.com/', `https://x-access-token:${env.GITHUB_TOKEN}@github.com/`);
 
   // Process asynchronously
   ctx.waitUntil((async () => {
+    let commentId: number | null = null;
     try {
       // Get or create sandbox (one per repo, not per PR)
       const sandboxId = `latex-${repoFullName.replace('/', '-')}`;
@@ -345,70 +369,118 @@ async function handleLatexCompilation(
       // Clone or update repository
       const repoPath = '/workspace/repo';
 
-      // Configure git credentials (avoids logging token in URLs)
-      await sandbox.exec(`git config --global credential.helper store`);
-      await sandbox.writeFile('/.git-credentials', `https://x-access-token:${env.GITHUB_TOKEN}@github.com`);
-
       // Check if repo exists
       const checkRepo = await sandbox.exec(`test -d ${repoPath} && echo "exists"`);
 
       if (checkRepo.stdout.includes('exists')) {
         // Repo exists, fetch and reset to latest
+        // Configure git credentials for fetch/push operations
+        await sandbox.exec(`git config --global credential.helper store`);
+        await sandbox.writeFile('/.git-credentials', `https://x-access-token:${env.GITHUB_TOKEN}@github.com`);
+
         await sandbox.exec(`cd ${repoPath} && git fetch origin ${safeHeadRef}`);
         await sandbox.exec(`cd ${repoPath} && git reset --hard origin/${safeHeadRef}`);
       } else {
-        // Clone fresh
-        await sandbox.exec(`git clone --depth 1 --branch ${safeHeadRef} ${safeCloneUrl} ${repoPath}`);
+        // Clone fresh with token in URL
+        const cloneResult = await sandbox.exec(`git clone --depth 1 --branch ${safeHeadRef} ${cloneUrlWithToken} ${repoPath}`);
+
+        if (!cloneResult.success) {
+          // Sanitize error message to remove token before showing to user
+          const sanitizedError = cloneResult.stderr.replace(new RegExp(env.GITHUB_TOKEN, 'g'), '***');
+          // Post error comment
+          await postGitHubComment(
+            repoFullName,
+            prNumber,
+            `❌ Failed to clone repository\n\nError: ${sanitizedError}\n\nPlease check:\n- GitHub token has access to this repository\n- Branch name is correct: \`${headRef}\``,
+            env
+          );
+          return;
+        }
+
+        // Configure git credentials for future push operations
+        await sandbox.exec(`git config --global credential.helper store`);
+        await sandbox.writeFile('/.git-credentials', `https://x-access-token:${env.GITHUB_TOKEN}@github.com`);
       }
 
       // Check if the latest commit was made by the bot (prevent infinite loop)
-      const authorCheck = await sandbox.exec(`cd ${repoPath} && git log -1 --format='%an'`);
-      if (authorCheck.stdout.trim() === 'latex-bot') {
-        // Silently skip - delete the initial comment
-        const [owner, repo] = repoFullName.split('/');
-        await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/comments/${commentId}`, {
-          method: 'DELETE',
-          headers: {
-            'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
-            'Accept': 'application/vnd.github+json',
-            'User-Agent': 'latex-bot'
-          }
-        });
-        return;
+      // Only skip for automatic triggers; manual commands should always compile
+      if (!isManualTrigger) {
+        const authorCheck = await sandbox.exec(`cd ${repoPath} && git log -1 --format='%an'`);
+        const authorName = authorCheck.stdout.trim();
+
+        if (authorName === 'latex-bot') {
+          // Silently skip - don't post any comment
+          return;
+        }
       }
 
-      // Find .tex files
-      const texFiles = await findTexFiles(sandbox, repoPath);
+      // Only post initial comment if we're actually going to compile
+      commentId = await postGitHubComment(
+        repoFullName,
+        prNumber,
+        '🔄 LaTeX compilation started...',
+        env
+      );
 
-      if (texFiles.length === 0) {
-        await updateGitHubComment(
-          repoFullName,
-          commentId,
-          '⚠️ No .tex files with \\documentclass found in repository',
-          env.GITHUB_TOKEN
-        );
-        return;
-      }
+      // Get list of changed files in this PR (security: only compile files in PR)
+      const changedFiles = await getChangedFiles(repoFullName, prNumber, env);
+      const texFilesChanged = changedFiles.filter(f => f.endsWith('.tex'));
 
       // Select which file to compile
       let fileToCompile: string | null = null;
 
       if (targetFile) {
-        // User specified a file
-        const fullPath = `${repoPath}/${targetFile}`;
-        const found = texFiles.find(f => f === fullPath || f.endsWith(targetFile));
-        if (found) {
-          fileToCompile = found;
-        } else {
+        // User specified a file - check if it's in PR changes (security)
+        const sanitizedTarget = sanitizePath(targetFile);
+
+        // Check if the specified file is in the PR changes
+        const isInPR = changedFiles.some(f =>
+          f === sanitizedTarget || f.endsWith(sanitizedTarget) || sanitizedTarget.endsWith(f)
+        );
+
+        if (!isInPR) {
           await updateGitHubComment(
             repoFullName,
             commentId,
-            `❌ Could not find specified file: ${targetFile}\n\nAvailable .tex files:\n${texFiles.map(f => `- ${f.replace(repoPath + '/', '')}`).join('\n')}`,
-            env.GITHUB_TOKEN
+            `❌ File \`${targetFile}\` is not in this PR's changes.\n\nFor security, only files changed in this PR can be compiled.\n\nChanged .tex files in this PR:\n${changedFiles.filter(f => f.endsWith('.tex')).map(f => `- ${f}`).join('\n') || '(none)'}`,
+            env
+          );
+          return;
+        }
+
+        // File is in PR, compile it
+        fileToCompile = `${repoPath}/${sanitizedTarget}`;
+
+        // Verify file exists
+        try {
+          await sandbox.readFile(fileToCompile);
+        } catch (e) {
+          await updateGitHubComment(
+            repoFullName,
+            commentId,
+            `❌ File \`${targetFile}\` not found in repository`,
+            env
           );
           return;
         }
       } else {
+        // Auto-detect: find .tex files in PR changes
+        const texFiles = await findTexFilesInPR(sandbox, repoPath, changedFiles);
+
+        if (texFiles.length === 0) {
+          const debugMsg = texFilesChanged.length > 0
+            ? `⚠️ No .tex files found in PR changes\n\nChanged .tex files detected: ${texFilesChanged.join(', ')}\nBut could not read them from the repository.`
+            : `⚠️ No .tex files found in PR changes\n\nAll changed files:\n${changedFiles.slice(0, 10).map(f => `- ${f}`).join('\n')}${changedFiles.length > 10 ? `\n... and ${changedFiles.length - 10} more` : ''}`;
+
+          await updateGitHubComment(
+            repoFullName,
+            commentId,
+            debugMsg,
+            env
+          );
+          return;
+        }
+
         // Auto-detect main document
         const repoName = repoFullName.split('/')[1];
         fileToCompile = selectMainDocument(texFiles, repoName);
@@ -419,7 +491,7 @@ async function handleLatexCompilation(
           repoFullName,
           commentId,
           '❌ Could not determine which .tex file to compile',
-          env.GITHUB_TOKEN
+          env
         );
         return;
       }
@@ -429,7 +501,7 @@ async function handleLatexCompilation(
         repoFullName,
         commentId,
         `🔨 Compiling ${fileName}...`,
-        env.GITHUB_TOKEN
+        env
       );
 
       // Compile LaTeX
@@ -442,7 +514,7 @@ async function handleLatexCompilation(
           repoFullName,
           commentId,
           errorMsg,
-          env.GITHUB_TOKEN
+          env
         );
         return;
       }
@@ -480,18 +552,30 @@ ${compileResult.logs.slice(-MAX_LOG_SIZE)}
         repoFullName,
         commentId,
         successMsg,
-        env.GITHUB_TOKEN
+        env
       );
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       const stackTrace = error instanceof Error ? error.stack : '';
-      await updateGitHubComment(
-        repoFullName,
-        commentId,
-        `❌ Compilation failed: ${errorMessage}\n\n<details>\n<summary>Stack trace</summary>\n\n\`\`\`\n${stackTrace}\n\`\`\`\n</details>`,
-        env.GITHUB_TOKEN
-      );
+
+      // Only update comment if we posted one
+      if (commentId) {
+        await updateGitHubComment(
+          repoFullName,
+          commentId,
+          `❌ Compilation failed: ${errorMessage}\n\n<details>\n<summary>Stack trace</summary>\n\n\`\`\`\n${stackTrace}\n\`\`\`\n</details>`,
+          env
+        );
+      } else {
+        // No comment to update, post a new one
+        await postGitHubComment(
+          repoFullName,
+          prNumber,
+          `❌ Compilation failed: ${errorMessage}\n\n<details>\n<summary>Stack trace</summary>\n\n\`\`\`\n${stackTrace}\n\`\`\`\n</details>`,
+          env
+        );
+      }
     }
   })());
 }
