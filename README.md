@@ -4,13 +4,13 @@ A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX
 
 ## Features
 
-- **Automatic Compilation**: Triggers on PR open, reopen, or new commits
-- **Manual Trigger**: Use `/latex compile` command in PR comments
-- **Smart Detection**: Automatically finds main .tex documents (files with `\documentclass`)
+- **Automatic Compilation**: Triggers on PR open, reopen, or new commits (skips if last commit is from bot)
+- **Manual Trigger**: Use `/latex compile` or `@latex-bot compile` commands to force compilation
+- **Smart Detection**: Automatically finds and compiles .tex files changed in the PR
 - **Package Auto-Install**: Detects missing LaTeX packages and installs them via tlmgr
 - **PDF Delivery**: Commits compiled PDFs to `.latex-bot-output/` in the PR branch
 - **Detailed Feedback**: Posts compilation status, logs, and download links in PR comments
-- **Secure**: Validates GitHub webhook signatures
+- **Secure**: Only compiles files in PR changes, validates webhook signatures
 
 ## How It Works
 
@@ -93,7 +93,9 @@ In your GitHub repository:
 The bot automatically compiles LaTeX when:
 - A PR is opened
 - A PR is reopened
-- New commits are pushed to a PR
+- New commits are pushed to a PR (unless the last commit was made by the bot itself)
+
+**Note:** The bot won't retrigger after committing a PDF to prevent infinite loops.
 
 ### Manual Compilation
 
@@ -140,12 +142,14 @@ Example comment:
 
 ## File Detection
 
-The bot looks for .tex files containing `\documentclass` (main documents). If multiple are found, it prefers:
+The bot compiles any `.tex` file that was changed in the PR. If multiple `.tex` files are found, it automatically selects one based on preference:
 1. `main.tex`
 2. `paper.tex`
 3. `article.tex`
 4. `<repo-name>.tex`
 5. First found
+
+You can also specify which file to compile using `/latex compile path/to/file.tex`.
 
 ## Local Development
 
@@ -175,11 +179,17 @@ cloudflared tunnel --url http://localhost:8787
 - **Durable Objects**: Maintains sandbox state
 - **GitHub API**: Posts comments and commits PDFs
 
+## Security
+
+- **Token Visibility**: The GitHub token appears in internal sandbox logs (visible via `wrangler tail` to bot owner only). This is necessary for git authentication and doesn't expose the token to end users.
+- **PR Scope**: The bot only compiles `.tex` files that were changed in the PR, preventing arbitrary file compilation.
+- **Webhook Validation**: All GitHub webhooks are validated using HMAC-SHA256 signatures.
+
 ## Troubleshooting
 
 ### "No .tex files found"
 
-Ensure your .tex files contain `\documentclass`. Files that only have `\input` or `\include` are not main documents.
+Ensure your PR includes changes to `.tex` files. The bot only compiles files that are part of the PR changes.
 
 ### "Missing package" errors
 
