@@ -1,0 +1,68 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{hyperref}
+
+\title{LaTeX Bot Demo}
+\author{Automated by LaTeX Bot}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+
+This is an example document demonstrating the \textbf{LaTeX Bot} in action! This bot automatically compiles \LaTeX\ files in pull requests and commits the generated PDFs.
+
+\section{Features}
+
+The bot provides several useful features:
+
+\begin{itemize}
+    \item Automatic compilation on PR open/update
+    \item Manual compilation via \texttt{/latex compile} command
+    \item Package auto-installation with \texttt{tlmgr}
+    \item Secure: only compiles files in PR changes
+    \item PDF delivery in \texttt{.latex-bot-output/} directory
+\end{itemize}
+
+\section{Example Math}
+
+Here's a demonstration of LaTeX's mathematical typesetting capabilities:
+
+\begin{equation}
+    E = mc^2
+\end{equation}
+
+The quadratic formula:
+
+\begin{equation}
+    x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
+\end{equation}
+
+\section{Code Example}
+
+The bot is built with:
+\begin{itemize}
+    \item Cloudflare Workers (serverless edge computing)
+    \item Cloudflare Sandbox SDK (Docker containers)
+    \item GitHub API (webhooks and comments)
+    \item TypeScript (type-safe development)
+\end{itemize}
+
+\section{Try It Yourself}
+
+To use the bot:
+\begin{enumerate}
+    \item Make changes to any \texttt{.tex} file in your PR
+    \item The bot automatically compiles and commits the PDF
+    \item Or comment \texttt{/latex compile} to manually trigger
+\end{enumerate}
+
+\section{Learn More}
+
+Check out the repository for setup instructions and documentation:
+\url{https://github.com/your-repo/latex-bot}
+
+\end{document}
