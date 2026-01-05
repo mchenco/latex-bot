@@ -2,6 +2,8 @@
 
 A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX files in pull requests and commits the generated PDFs back to the branch.
 
+**[→ See it in action!](https://github.com/mchenco/latex-bot/pull/5)** Check out the example PR to see how the bot works.
+
 ## Features
 
 - **Automatic Compilation**: Triggers on PR open, reopen, or new commits (skips if last commit is from bot)

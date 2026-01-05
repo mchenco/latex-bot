@@ -294,6 +294,10 @@ async function commitPdfToBranch(
   await sandbox.exec(`cd ${repoPath} && git config user.name "latex-bot"`);
   await sandbox.exec(`cd ${repoPath} && git config user.email "latex-bot@users.noreply.github.com"`);
 
+  // Fetch latest changes to avoid push conflicts
+  await sandbox.exec(`cd ${repoPath} && git fetch origin ${safeHeadRef}`);
+  await sandbox.exec(`cd ${repoPath} && git rebase origin/${safeHeadRef}`);
+
   // Add and commit
   await sandbox.exec(`cd ${repoPath} && git add .latex-bot-output/${safeFileName}`);
   await sandbox.exec(`cd ${repoPath} && git commit -m "Add compiled PDF: ${safeFileName}"`);
