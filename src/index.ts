@@ -123,35 +123,60 @@ async function updateGitHubComment(
   });
 }
 
-// Find .tex files and detect main documents
-async function findTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
-  const result = await sandbox.exec(`find ${repoPath} -name "*.tex" -type f`);
-  if (!result.success || !result.stdout.trim()) {
-    return [];
-  }
+// Get changed .tex files from PR
+async function getPRChangedTexFiles(
+  repoFullName: string,
+  prNumber: number,
+  githubToken: string
+): Promise<string[]> {
+  const [owner, repo] = repoFullName.split('/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/files`;
 
-  const texFiles = result.stdout.trim().split('\n');
+  const response = await fetch(url, {
+    headers: {
+      'Authorization': `Bearer ${githubToken}`,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'latex-bot'
+    }
+  });
+
+  const files = await response.json() as any[];
+  
+  // Filter for .tex files that were added or modified (not deleted)
+  return files
+    .filter(file => 
+      file.filename.endsWith('.tex') && 
+      (file.status === 'added' || file.status === 'modified')
+    )
+    .map(file => file.filename);
+}
+
+// Check if file has \documentclass declaration
+async function hasDocumentClass(sandbox: any, filePath: string): Promise<boolean> {
+  try {
+    const content = await sandbox.readFile(filePath);
+    return content.content.includes('\\documentclass');
+  } catch (error) {
+    return false;
+  }
+}
+
+// Find .tex files with \documentclass from changed files in PR
+async function findTexFilesInPR(
+  sandbox: any,
+  repoPath: string,
+  changedTexFiles: string[]
+): Promise<string[]> {
   const mainDocs: string[] = [];
 
-  // Check each file for \documentclass (indicates main document)
-  for (const file of texFiles) {
-    const content = await sandbox.readFile(file);
-    if (content.content.includes('\\documentclass')) {
-      mainDocs.push(file);
+  for (const file of changedTexFiles) {
+    const fullPath = `${repoPath}/${file}`;
+    if (await hasDocumentClass(sandbox, fullPath)) {
+      mainDocs.push(fullPath);
     }
   }
 
   return mainDocs;
-}
-
-// Find all .tex files without filtering by documentclass
-async function findAllTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
-  const result = await sandbox.exec(`find ${repoPath} -name "*.tex" -type f`);
-  if (!result.success || !result.stdout.trim()) {
-    return [];
-  }
-
-  return result.stdout.trim().split('\n');
 }
 
 // Detect main document from list of candidates
@@ -387,45 +412,46 @@ async function handleLatexCompilation(
         return;
       }
 
+      // Get changed .tex files from the PR
+      const changedTexFiles = await getPRChangedTexFiles(repoFullName, prNumber, env.GITHUB_TOKEN);
+
+      if (changedTexFiles.length === 0) {
+        await updateGitHubComment(
+          repoFullName,
+          commentId,
+          '⚠️ No .tex files were changed in this PR',
+          env.GITHUB_TOKEN
+        );
+        return;
+      }
+
       // Select which file to compile
       let fileToCompile: string | null = null;
 
       if (targetFile) {
-        // User specified a file - search in ALL .tex files, not just ones with \documentclass
-        const allTexFiles = await findAllTexFiles(sandbox, repoPath);
+        // User specified a file - check if it's in the changed files
+        const found = changedTexFiles.find(f => f === targetFile || f.endsWith(targetFile));
         
-        if (allTexFiles.length === 0) {
-          await updateGitHubComment(
-            repoFullName,
-            commentId,
-            '⚠️ No .tex files found in repository',
-            env.GITHUB_TOKEN
-          );
-          return;
-        }
-
-        const fullPath = `${repoPath}/${targetFile}`;
-        const found = allTexFiles.find(f => f === fullPath || f.endsWith(targetFile));
         if (found) {
-          fileToCompile = found;
+          fileToCompile = `${repoPath}/${found}`;
         } else {
           await updateGitHubComment(
             repoFullName,
             commentId,
-            `❌ Could not find specified file: ${targetFile}\n\nAvailable .tex files:\n${allTexFiles.map(f => `- ${f.replace(repoPath + '/', '')}`).join('\n')}`,
+            `❌ Could not find specified file: ${targetFile}\n\nChanged .tex files in this PR:\n${changedTexFiles.map(f => `- ${f}`).join('\n')}`,
             env.GITHUB_TOKEN
           );
           return;
         }
       } else {
-        // Auto-detect main document - only search files with \documentclass
-        const texFiles = await findTexFiles(sandbox, repoPath);
+        // Auto-detect main document - only search changed files with \documentclass
+        const texFiles = await findTexFilesInPR(sandbox, repoPath, changedTexFiles);
         
         if (texFiles.length === 0) {
           await updateGitHubComment(
             repoFullName,
             commentId,
-            '⚠️ No .tex files with \\documentclass found in repository',
+            `⚠️ No .tex files with \\documentclass found in PR changes\n\nChanged .tex files:\n${changedTexFiles.map(f => `- ${f}`).join('\n')}`,
             env.GITHUB_TOKEN
           );
           return;
