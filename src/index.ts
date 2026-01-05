@@ -136,7 +136,7 @@ async function findTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
   // Check each file for \documentclass (indicates main document)
   for (const file of texFiles) {
     const content = await sandbox.readFile(file);
-    if (content.content.includes('\\documentclass')) {
+    if (content.content.includes('\documentclass')) {
       mainDocs.push(file);
     }
   }
