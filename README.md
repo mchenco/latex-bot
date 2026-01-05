@@ -14,13 +14,20 @@ A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX
 
 ## How It Works
 
-1. GitHub sends a webhook when a PR is opened or `/latex compile` is commented
-2. Cloudflare Worker validates the webhook and spawns a sandbox
-3. Sandbox clones the repository and finds .tex files
-4. Compiles the main document with pdflatex (runs twice for references)
-5. If packages are missing, attempts to install them with tlmgr
-6. Commits the generated PDF to `.latex-bot-output/` in the PR branch
-7. Posts a comment with download links and compilation logs
+**Architecture:**
+- **Cloudflare Workers**: Handles webhooks and orchestration
+- **Sandbox SDK**: Isolated Docker container with LaTeX toolchain
+- **Durable Objects**: Maintains per-repository sandbox state
+- **GitHub API**: Retrieves PR files, posts comments, commits PDFs
+
+**Compilation Flow:**
+1. GitHub sends a webhook when a PR is opened/updated or `/latex compile` is commented
+2. Worker validates the webhook signature and spawns a sandbox
+3. Sandbox clones the PR branch and identifies changed `.tex` files
+4. Compiles with pdflatex (runs twice for cross-references)
+5. Auto-installs missing packages via tlmgr if needed
+6. Commits generated PDF to `.latex-bot-output/` in the PR branch
+7. Posts/updates a comment with compilation status and download links
 
 ## Setup
 
@@ -150,34 +157,6 @@ The bot compiles any `.tex` file that was changed in the PR. If multiple `.tex` 
 5. First found
 
 You can also specify which file to compile using `/latex compile path/to/file.tex`.
-
-## Local Development
-
-```bash
-npx wrangler dev
-```
-
-Test the webhook locally:
-
-```bash
-curl -X POST http://localhost:8787/webhook \
-  -H "x-github-event: pull_request" \
-  -H "x-hub-signature-256: sha256=..." \
-  -d @test-payload.json
-```
-
-For local testing, you can use [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/):
-
-```bash
-cloudflared tunnel --url http://localhost:8787
-```
-
-## Architecture
-
-- **Cloudflare Workers**: Handles webhooks and orchestration
-- **Sandbox SDK**: Isolated Docker container for git + LaTeX compilation
-- **Durable Objects**: Maintains sandbox state
-- **GitHub API**: Posts comments and commits PDFs
 
 ## Security
 
