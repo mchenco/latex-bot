@@ -1,9 +1,9 @@
 {
-  "name": "@cloudflare/sandbox-minimal-example",
+  "name": "latex-bot",
   "version": "1.0.0",
   "type": "module",
-  "private": true,
-  "description": "A minimal example of using the Sandbox SDK",
+  "private": false,
+  "description": "A GitHub bot that compiles LaTeX files in pull requests using Cloudflare Sandbox SDK",
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
@@ -17,6 +17,14 @@
     "typescript": "^5.9.3",
     "wrangler": "^4.54.0"
   },
+  "keywords": [
+    "latex",
+    "github-bot",
+    "cloudflare",
+    "sandbox",
+    "pdflatex",
+    "ci-cd"
+  ],
   "author": "",
   "license": "MIT"
 }

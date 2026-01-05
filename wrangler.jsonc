@@ -17,8 +17,8 @@
 		{
 			"class_name": "Sandbox",
 			"image": "./Dockerfile",
-			"instance_type": "lite",
-			"max_instances": 1
+			"instance_type": "standard-1",
+			"max_instances": 3
 		}
 	],
 	"durable_objects": {
@@ -53,8 +53,11 @@
 	 * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
 	 * Note: Use secrets to store sensitive data.
 	 * https://developers.cloudflare.com/workers/configuration/secrets/
+	 *
+	 * Set these secrets with:
+	 * wrangler secret put GITHUB_TOKEN
+	 * wrangler secret put GITHUB_WEBHOOK_SECRET
 	 */
-	// "vars": {  "MY_VARIABLE": "production_value" }
 	/**
 	 * Static Assets
 	 * https://developers.cloudflare.com/workers/static-assets/binding/

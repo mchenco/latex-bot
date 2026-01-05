@@ -8,6 +8,8 @@ declare namespace Cloudflare {
 	}
 	interface Env {
 		Sandbox: DurableObjectNamespace<import("./src/index").Sandbox>;
+		GITHUB_TOKEN: string;
+		GITHUB_WEBHOOK_SECRET: string;
 	}
 }
 interface Env extends Cloudflare.Env {}

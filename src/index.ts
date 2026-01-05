@@ -2,33 +2,554 @@ import { getSandbox } from '@cloudflare/sandbox';
 
 export { Sandbox } from '@cloudflare/sandbox';
 
+// Configuration and limits
+const COMPILATION_TIMEOUT_MS = 120000; // 2 minutes
+const MAX_LOG_SIZE = 3000; // characters
+const MAX_PDF_SIZE_MB = 10;
+
+// GitHub webhook payload types
+interface GitHubPullRequestEvent {
+  action: 'opened' | 'reopened' | 'synchronize' | string;
+  pull_request: {
+    number: number;
+    head: {
+      ref: string;
+      sha: string;
+      repo: {
+        clone_url: string;
+        full_name: string;
+      };
+    };
+    base: {
+      repo: {
+        clone_url: string;
+        full_name: string;
+      };
+    };
+  };
+  repository: {
+    full_name: string;
+    clone_url: string;
+  };
+}
+
+interface GitHubIssueCommentEvent {
+  action: 'created' | string;
+  issue: {
+    number: number;
+    pull_request?: {
+      url: string;
+    };
+  };
+  comment: {
+    body: string;
+    user: {
+      login: string;
+    };
+  };
+  repository: {
+    full_name: string;
+    clone_url: string;
+  };
+}
+
+// Verify GitHub webhook signature
+async function verifyGitHubSignature(
+  payload: string,
+  signature: string,
+  secret: string
+): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const signed = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
+  const expectedSignature = 'sha256=' + Array.from(new Uint8Array(signed))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  return signature === expectedSignature;
+}
+
+// Post a comment to a GitHub PR
+async function postGitHubComment(
+  repoFullName: string,
+  prNumber: number,
+  comment: string,
+  githubToken: string
+): Promise<number> {
+  const [owner, repo] = repoFullName.split('/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/issues/${prNumber}/comments`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${githubToken}`,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'latex-bot',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ body: comment })
+  });
+
+  const data = await response.json() as any;
+  return data.id;
+}
+
+// Update an existing GitHub comment
+async function updateGitHubComment(
+  repoFullName: string,
+  commentId: number,
+  comment: string,
+  githubToken: string
+): Promise<void> {
+  const [owner, repo] = repoFullName.split('/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/issues/comments/${commentId}`;
+
+  await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': `Bearer ${githubToken}`,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'latex-bot',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ body: comment })
+  });
+}
+
+// Find .tex files and detect main documents
+async function findTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
+  const result = await sandbox.exec(`find ${repoPath} -name "*.tex" -type f`);
+  if (!result.success || !result.stdout.trim()) {
+    return [];
+  }
+
+  const texFiles = result.stdout.trim().split('\n');
+  const mainDocs: string[] = [];
+
+  // Check each file for \documentclass (indicates main document)
+  for (const file of texFiles) {
+    const content = await sandbox.readFile(file);
+    if (content.content.includes('\\documentclass')) {
+      mainDocs.push(file);
+    }
+  }
+
+  return mainDocs;
+}
+
+// Detect main document from list of candidates
+function selectMainDocument(texFiles: string[], repoName: string): string | null {
+  if (texFiles.length === 0) return null;
+  if (texFiles.length === 1) return texFiles[0];
+
+  // Prefer files with common main document names
+  const preferredNames = ['main.tex', 'paper.tex', 'article.tex', `${repoName}.tex`];
+
+  for (const preferred of preferredNames) {
+    const match = texFiles.find(f => f.endsWith(preferred));
+    if (match) return match;
+  }
+
+  // Return the first one
+  return texFiles[0];
+}
+
+// Sanitize file path to prevent command injection
+function sanitizePath(path: string): string {
+  // Remove any characters that could be used for command injection
+  return path.replace(/[;&|`$(){}[\]<>]/g, '');
+}
+
+// Compile LaTeX file to PDF
+async function compileLatex(
+  sandbox: any,
+  texFile: string,
+  repoPath: string
+): Promise<{ success: boolean; pdfPath?: string; logs: string; error?: string }> {
+  // Sanitize paths to prevent command injection
+  texFile = sanitizePath(texFile);
+
+  const fileName = texFile.split('/').pop()!;
+  const fileDir = texFile.substring(0, texFile.lastIndexOf('/'));
+  const baseName = fileName.replace('.tex', '');
+
+  // Run pdflatex twice (for references)
+  const result1 = await sandbox.exec(
+    `cd ${fileDir} && pdflatex -interaction=nonstopmode -halt-on-error ${fileName}`
+  );
+
+  let logs = result1.stdout + '\n' + result1.stderr;
+
+  // Check for missing packages
+  const missingPackageMatch = result1.stderr.match(/LaTeX Error: File `([^']+)' not found/);
+  if (missingPackageMatch) {
+    const missingPackage = missingPackageMatch[1].replace('.sty', '');
+    logs += `\n\n🔧 Attempting to install missing package: ${missingPackage}\n`;
+
+    // Try to install the package
+    const installResult = await sandbox.exec(`tlmgr install ${missingPackage}`);
+    logs += installResult.stdout + '\n' + installResult.stderr;
+
+    if (installResult.success) {
+      // Retry compilation
+      const retryResult = await sandbox.exec(
+        `cd ${fileDir} && pdflatex -interaction=nonstopmode -halt-on-error ${fileName}`
+      );
+      logs += '\n\n🔄 Retry after package installation:\n';
+      logs += retryResult.stdout + '\n' + retryResult.stderr;
+
+      if (!retryResult.success) {
+        return { success: false, logs, error: 'Compilation failed after installing missing package' };
+      }
+    } else {
+      return { success: false, logs, error: `Failed to install package: ${missingPackage}` };
+    }
+  } else if (!result1.success) {
+    return { success: false, logs, error: 'Compilation failed' };
+  }
+
+  // Run second pass for references
+  const result2 = await sandbox.exec(
+    `cd ${fileDir} && pdflatex -interaction=nonstopmode -halt-on-error ${fileName}`
+  );
+  logs += '\n\n=== Second pass ===\n' + result2.stdout + '\n' + result2.stderr;
+
+  const pdfPath = `${fileDir}/${baseName}.pdf`;
+
+  // Check if PDF was created
+  const checkPdf = await sandbox.exec(`test -f ${pdfPath} && echo "exists"`);
+  if (!checkPdf.stdout.includes('exists')) {
+    return { success: false, logs, error: 'PDF file was not generated' };
+  }
+
+  return { success: true, pdfPath, logs };
+}
+
+// Commit PDF to PR branch
+async function commitPdfToBranch(
+  sandbox: any,
+  repoPath: string,
+  pdfPath: string,
+  fileName: string,
+  headRef: string
+): Promise<string> {
+  // Create output directory
+  await sandbox.exec(`mkdir -p ${repoPath}/.latex-bot-output`);
+
+  // Copy PDF to output directory
+  const outputPath = `${repoPath}/.latex-bot-output/${fileName}`;
+  await sandbox.exec(`cp ${pdfPath} ${outputPath}`);
+
+  // Configure git
+  await sandbox.exec(`cd ${repoPath} && git config user.name "latex-bot"`);
+  await sandbox.exec(`cd ${repoPath} && git config user.email "latex-bot@users.noreply.github.com"`);
+
+  // Add and commit
+  await sandbox.exec(`cd ${repoPath} && git add .latex-bot-output/${fileName}`);
+  await sandbox.exec(`cd ${repoPath} && git commit -m "Add compiled PDF: ${fileName}"`);
+
+  // Push to remote (credentials already configured globally)
+  const pushResult = await sandbox.exec(`cd ${repoPath} && git push origin HEAD:${headRef}`);
+
+  if (!pushResult.success) {
+    throw new Error(`Failed to push PDF: ${pushResult.stderr}`);
+  }
+
+  // Return the blob URL (need to get the commit SHA)
+  const shaResult = await sandbox.exec(`cd ${repoPath} && git rev-parse HEAD`);
+  const commitSha = shaResult.stdout.trim();
+
+  return commitSha;
+}
+
+// Handle LaTeX compilation for a PR
+async function handleLatexCompilation(
+  event: GitHubPullRequestEvent | GitHubIssueCommentEvent,
+  env: Env,
+  ctx: ExecutionContext,
+  targetFile?: string
+): Promise<void> {
+  const isPREvent = 'pull_request' in event;
+  const repoFullName = event.repository.full_name;
+  const prNumber = isPREvent ? event.pull_request.number : event.issue.number;
+
+  // Get PR details if this is a comment event
+  let cloneUrl: string;
+  let headRef: string;
+  let headSha: string;
+
+  if (isPREvent) {
+    cloneUrl = event.pull_request.head.repo.clone_url;
+    headRef = event.pull_request.head.ref;
+    headSha = event.pull_request.head.sha;
+  } else {
+    // For comment events, we need to fetch PR details
+    const [owner, repo] = repoFullName.split('/');
+    const prUrl = `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}`;
+    const prResponse = await fetch(prUrl, {
+      headers: {
+        'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'latex-bot'
+      }
+    });
+    const prData = await prResponse.json() as any;
+    cloneUrl = prData.head.repo.clone_url;
+    headRef = prData.head.ref;
+    headSha = prData.head.sha;
+  }
+
+  // Post initial comment and get its ID
+  const commentId = await postGitHubComment(
+    repoFullName,
+    prNumber,
+    '🔄 LaTeX compilation started...',
+    env.GITHUB_TOKEN
+  );
+
+  // Process asynchronously
+  ctx.waitUntil((async () => {
+    try {
+      // Get or create sandbox (one per repo, not per PR)
+      const sandboxId = `latex-${repoFullName.replace('/', '-')}`;
+      const sandbox = getSandbox(env.Sandbox, sandboxId);
+
+      // Clone or update repository
+      const repoPath = '/workspace/repo';
+
+      // Configure git credentials (avoids logging token in URLs)
+      await sandbox.exec(`git config --global credential.helper store`);
+      await sandbox.writeFile('/.git-credentials', `https://x-access-token:${env.GITHUB_TOKEN}@github.com`);
+
+      // Check if repo exists
+      const checkRepo = await sandbox.exec(`test -d ${repoPath} && echo "exists"`);
+
+      if (checkRepo.stdout.includes('exists')) {
+        // Repo exists, fetch and reset to latest
+        await sandbox.exec(`cd ${repoPath} && git fetch origin ${headRef}`);
+        await sandbox.exec(`cd ${repoPath} && git reset --hard origin/${headRef}`);
+      } else {
+        // Clone fresh
+        await sandbox.exec(`git clone --depth 1 --branch ${headRef} ${cloneUrl} ${repoPath}`);
+      }
+
+      // Check if the latest commit was made by the bot (prevent infinite loop)
+      const authorCheck = await sandbox.exec(`cd ${repoPath} && git log -1 --format='%an'`);
+      if (authorCheck.stdout.trim() === 'latex-bot') {
+        // Silently skip - delete the initial comment
+        const [owner, repo] = repoFullName.split('/');
+        await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/comments/${commentId}`, {
+          method: 'DELETE',
+          headers: {
+            'Authorization': `Bearer ${env.GITHUB_TOKEN}`,
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'latex-bot'
+          }
+        });
+        return;
+      }
+
+      // Find .tex files
+      const texFiles = await findTexFiles(sandbox, repoPath);
+
+      if (texFiles.length === 0) {
+        await updateGitHubComment(
+          repoFullName,
+          commentId,
+          '⚠️ No .tex files with \\documentclass found in repository',
+          env.GITHUB_TOKEN
+        );
+        return;
+      }
+
+      // Select which file to compile
+      let fileToCompile: string | null = null;
+
+      if (targetFile) {
+        // User specified a file
+        const fullPath = `${repoPath}/${targetFile}`;
+        const found = texFiles.find(f => f === fullPath || f.endsWith(targetFile));
+        if (found) {
+          fileToCompile = found;
+        } else {
+          await updateGitHubComment(
+            repoFullName,
+            commentId,
+            `❌ Could not find specified file: ${targetFile}\n\nAvailable .tex files:\n${texFiles.map(f => `- ${f.replace(repoPath + '/', '')}`).join('\n')}`,
+            env.GITHUB_TOKEN
+          );
+          return;
+        }
+      } else {
+        // Auto-detect main document
+        const repoName = repoFullName.split('/')[1];
+        fileToCompile = selectMainDocument(texFiles, repoName);
+      }
+
+      if (!fileToCompile) {
+        await updateGitHubComment(
+          repoFullName,
+          commentId,
+          '❌ Could not determine which .tex file to compile',
+          env.GITHUB_TOKEN
+        );
+        return;
+      }
+
+      const fileName = fileToCompile.split('/').pop()!;
+      await updateGitHubComment(
+        repoFullName,
+        commentId,
+        `🔨 Compiling ${fileName}...`,
+        env.GITHUB_TOKEN
+      );
+
+      // Compile LaTeX
+      const compileResult = await compileLatex(sandbox, fileToCompile, repoPath);
+
+      if (!compileResult.success) {
+        // Update comment with error and logs
+        const errorMsg = `❌ Compilation failed: ${compileResult.error}\n\n<details>\n<summary>View compilation logs</summary>\n\n\`\`\`\n${compileResult.logs.slice(-MAX_LOG_SIZE)}\n\`\`\`\n</details>`;
+        await updateGitHubComment(
+          repoFullName,
+          commentId,
+          errorMsg,
+          env.GITHUB_TOKEN
+        );
+        return;
+      }
+
+      // Commit PDF to branch
+      const pdfFileName = fileName.replace('.tex', '.pdf');
+      const commitSha = await commitPdfToBranch(
+        sandbox,
+        repoPath,
+        compileResult.pdfPath!,
+        pdfFileName,
+        headRef
+      );
+
+      // Generate download link
+      const [owner, repo] = repoFullName.split('/');
+      const blobUrl = `https://github.com/${owner}/${repo}/blob/${commitSha}/.latex-bot-output/${pdfFileName}`;
+      const rawUrl = `https://github.com/${owner}/${repo}/raw/${commitSha}/.latex-bot-output/${pdfFileName}`;
+
+      // Update comment with success
+      const successMsg = `✅ Compiled successfully!
+
+**File:** ${fileName}
+**Output:** [Download PDF](${rawUrl}) | [View on GitHub](${blobUrl})
+
+<details>
+<summary>View compilation logs</summary>
+
+\`\`\`
+${compileResult.logs.slice(-MAX_LOG_SIZE)}
+\`\`\`
+</details>`;
+
+      await updateGitHubComment(
+        repoFullName,
+        commentId,
+        successMsg,
+        env.GITHUB_TOKEN
+      );
+
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const stackTrace = error instanceof Error ? error.stack : '';
+      await updateGitHubComment(
+        repoFullName,
+        commentId,
+        `❌ Compilation failed: ${errorMessage}\n\n<details>\n<summary>Stack trace</summary>\n\n\`\`\`\n${stackTrace}\n\`\`\`\n</details>`,
+        env.GITHUB_TOKEN
+      );
+    }
+  })());
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    // Get or create a sandbox instance
-    const sandbox = getSandbox(env.Sandbox, 'my-sandbox');
+    // GitHub webhook endpoint
+    if (url.pathname === '/webhook' && request.method === 'POST') {
+      // Verify signature
+      const signature = request.headers.get('x-hub-signature-256');
+      const payload = await request.text();
 
-    // Execute a shell command
-    if (url.pathname === '/run') {
-      const result = await sandbox.exec('echo "2 + 2 = $((2 + 2))"');
-      return Response.json({
-        output: result.stdout,
-        error: result.stderr,
-        exitCode: result.exitCode,
-        success: result.success
-      });
+      if (!signature || !env.GITHUB_WEBHOOK_SECRET) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+
+      const isValid = await verifyGitHubSignature(payload, signature, env.GITHUB_WEBHOOK_SECRET);
+      if (!isValid) {
+        return new Response('Invalid signature', { status: 401 });
+      }
+
+      // Parse event
+      const event = JSON.parse(payload);
+      const eventType = request.headers.get('x-github-event');
+
+      // Handle pull_request events
+      if (eventType === 'pull_request') {
+        const prEvent = event as GitHubPullRequestEvent;
+        if (['opened', 'reopened', 'synchronize'].includes(prEvent.action)) {
+          await handleLatexCompilation(prEvent, env, ctx);
+        }
+      }
+
+      // Handle issue_comment events (for /latex commands or @latex-bot mentions)
+      if (eventType === 'issue_comment') {
+        const commentEvent = event as GitHubIssueCommentEvent;
+        if (commentEvent.action === 'created' && commentEvent.issue.pull_request) {
+          const body = commentEvent.comment.body.trim();
+
+          // Check for /latex command or @latex-bot mention
+          const isLatexCommand = body.startsWith('/latex');
+          const isBotMention = body.includes('@latex-bot');
+
+          if (isLatexCommand || isBotMention) {
+            const parts = body.split(/\s+/);
+
+            // Find the command and target file
+            let command: string | undefined;
+            let targetFile: string | undefined;
+
+            if (isLatexCommand) {
+              command = parts[1]; // 'compile'
+              targetFile = parts[2]; // optional file path
+            } else if (isBotMention) {
+              // For @latex-bot, look for 'compile' after the mention
+              const mentionIndex = parts.findIndex(p => p.includes('@latex-bot'));
+              if (mentionIndex >= 0 && parts[mentionIndex + 1]) {
+                command = parts[mentionIndex + 1]; // 'compile'
+                targetFile = parts[mentionIndex + 2]; // optional file path
+              }
+            }
+
+            if (command === 'compile') {
+              await handleLatexCompilation(commentEvent, env, ctx, targetFile);
+            }
+          }
+        }
+      }
+
+      return new Response('OK', { status: 200 });
     }
 
-    // Work with files
-    if (url.pathname === '/file') {
-      await sandbox.writeFile('/workspace/hello.txt', 'Hello, Sandbox!');
-      const file = await sandbox.readFile('/workspace/hello.txt');
-      return Response.json({
-        content: file.content
-      });
+    // Health check endpoint
+    if (url.pathname === '/health') {
+      return Response.json({ status: 'ok' });
     }
 
-    return new Response('Try /run or /file');
+    return new Response('LaTeX Bot - Send webhooks to /webhook', { status: 200 });
   }
 };

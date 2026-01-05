@@ -1,0 +1,4 @@
+# Add this to your repository's .gitignore if you don't want
+# to track compiled PDFs in your git history
+
+.latex-bot-output/

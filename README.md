@@ -1,92 +1,191 @@
-# Minimal Sandbox SDK Example
+# LaTeX Bot
 
-A minimal Cloudflare Worker that demonstrates the core capabilities of the Sandbox SDK.
+A GitHub bot built with Cloudflare Sandbox SDK that automatically compiles LaTeX files in pull requests and commits the generated PDFs back to the branch.
 
 ## Features
 
-- **Command Execution**: Execute Python code in isolated containers
-- **File Operations**: Read and write files in the sandbox filesystem
-- **Simple API**: Two endpoints demonstrating basic sandbox operations
+- **Automatic Compilation**: Triggers on PR open, reopen, or new commits
+- **Manual Trigger**: Use `/latex compile` command in PR comments
+- **Smart Detection**: Automatically finds main .tex documents (files with `\documentclass`)
+- **Package Auto-Install**: Detects missing LaTeX packages and installs them via tlmgr
+- **PDF Delivery**: Commits compiled PDFs to `.latex-bot-output/` in the PR branch
+- **Detailed Feedback**: Posts compilation status, logs, and download links in PR comments
+- **Secure**: Validates GitHub webhook signatures
 
 ## How It Works
 
-This example provides two simple endpoints:
-
-1. **`/run`** - Executes Python code and returns the output
-2. **`/file`** - Creates a file, reads it back, and returns the contents
-
-## API Endpoints
-
-### Execute Python Code
-
-```bash
-GET http://localhost:8787/run
-```
-
-Runs `python -c "print(2 + 2)"` and returns:
-
-```json
-{
-  "output": "4\n",
-  "success": true
-}
-```
-
-### File Operations
-
-```bash
-GET http://localhost:8787/file
-```
-
-Creates `/workspace/hello.txt`, reads it back, and returns:
-
-```json
-{
-  "content": "Hello, Sandbox!"
-}
-```
+1. GitHub sends a webhook when a PR is opened or `/latex compile` is commented
+2. Cloudflare Worker validates the webhook and spawns a sandbox
+3. Sandbox clones the repository and finds .tex files
+4. Compiles the main document with pdflatex (runs twice for references)
+5. If packages are missing, attempts to install them with tlmgr
+6. Commits the generated PDF to `.latex-bot-output/` in the PR branch
+7. Posts a comment with download links and compilation logs
 
 ## Setup
 
-1. From the project root, run:
+### Prerequisites
+
+- Cloudflare account (free tier works)
+- GitHub repository with LaTeX files
+- GitHub Personal Access Token or GitHub App
+
+### 1. Clone and Install
 
 ```bash
+git clone <your-fork>
+cd latex-bot
 npm install
-npm run build
 ```
 
-2. Run locally:
+### 2. Configure GitHub Access
+
+Create a GitHub Personal Access Token with these permissions:
+- `contents: write` (to commit PDFs)
+- `pull_requests: write` (to comment on PRs)
+- `metadata: read` (to read repo info)
+
+Or create a GitHub App with the same permissions.
+
+### 3. Set Secrets
 
 ```bash
-cd examples/minimal # if you're not already here
-npm run dev
+# Set your GitHub token
+wrangler secret put GITHUB_TOKEN
+
+# Generate and set a webhook secret
+wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
-The first run will build the Docker container (2-3 minutes). Subsequent runs are much faster.
-
-## Testing
-
+The webhook secret can be any random string. Example:
 ```bash
-# Test command execution
-curl http://localhost:8787/run
-
-# Test file operations
-curl http://localhost:8787/file
+openssl rand -hex 32
 ```
 
-## Deploy
+### 4. Deploy
 
 ```bash
 npm run deploy
 ```
 
-After first deployment, wait 2-3 minutes for container provisioning before making requests.
+The first deployment will build the Docker image with LaTeX (~2-3 minutes). Note your Worker URL from the output.
 
-## Next Steps
+### 5. Configure GitHub Webhook
 
-This minimal example is the starting point for more complex applications. See the [Sandbox SDK documentation](https://developers.cloudflare.com/sandbox/) for:
+In your GitHub repository:
 
-- Advanced command execution and streaming
-- Background processes
-- Preview URLs for exposed services
-- Custom Docker images
+1. Go to **Settings → Webhooks → Add webhook**
+2. **Payload URL**: `https://your-worker.workers.dev/webhook`
+3. **Content type**: `application/json`
+4. **Secret**: The same secret you set with `wrangler secret put GITHUB_WEBHOOK_SECRET`
+5. **Events**: Select:
+   - Pull requests
+   - Issue comments
+6. Click **Add webhook**
+
+## Usage
+
+### Automatic Compilation
+
+The bot automatically compiles LaTeX when:
+- A PR is opened
+- A PR is reopened
+- New commits are pushed to a PR
+
+### Manual Compilation
+
+Comment on any PR:
+
+```
+/latex compile
+```
+
+To compile a specific file:
+
+```
+/latex compile path/to/file.tex
+```
+
+### Output
+
+Compiled PDFs are committed to `.latex-bot-output/` in your PR branch. The bot posts a comment with:
+- Compilation status
+- Download link (raw GitHub URL)
+- View link (GitHub blob URL)
+- Compilation logs (collapsed in details)
+
+Example comment:
+
+> ✅ Compiled successfully!
+>
+> **File:** main.tex
+> **Output:** [Download PDF](https://github.com/user/repo/raw/abc123/.latex-bot-output/main.pdf) | [View on GitHub](https://github.com/user/repo/blob/abc123/.latex-bot-output/main.pdf)
+>
+> <details>
+> <summary>View compilation logs</summary>
+> ...
+> </details>
+
+## File Detection
+
+The bot looks for .tex files containing `\documentclass` (main documents). If multiple are found, it prefers:
+1. `main.tex`
+2. `paper.tex`
+3. `article.tex`
+4. `<repo-name>.tex`
+5. First found
+
+## Local Development
+
+```bash
+npm run dev
+```
+
+Test the webhook locally:
+
+```bash
+curl -X POST http://localhost:8787/webhook \
+  -H "x-github-event: pull_request" \
+  -H "x-hub-signature-256: sha256=..." \
+  -d @test-payload.json
+```
+
+For local testing, you can use [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/):
+
+```bash
+cloudflared tunnel --url http://localhost:8787
+```
+
+## Architecture
+
+- **Cloudflare Workers**: Handles webhooks and orchestration
+- **Sandbox SDK**: Isolated Docker container for git + LaTeX compilation
+- **Durable Objects**: Maintains sandbox state
+- **GitHub API**: Posts comments and commits PDFs
+
+## Troubleshooting
+
+### "No .tex files found"
+
+Ensure your .tex files contain `\documentclass`. Files that only have `\input` or `\include` are not main documents.
+
+### "Missing package" errors
+
+The bot attempts to auto-install packages with `tlmgr`, but some packages may require dependencies not in the base image. Consider:
+- Adding commonly-needed packages to the Dockerfile
+- Using `\usepackage` for standard packages included in `texlive-latex-extra`
+
+### Compilation timeout
+
+LaTeX compilation can be slow for large documents. The sandbox has execution limits. Consider:
+- Simplifying complex documents
+- Removing unnecessary packages
+- Using `pdflatex` options like `-draftmode` for faster builds
+
+## Contributing
+
+This is an open-source bot. Users deploy their own instances with their own Cloudflare accounts. No shared infrastructure needed!
+
+## License
+
+MIT
