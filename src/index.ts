@@ -144,6 +144,16 @@ async function findTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
   return mainDocs;
 }
 
+// Find all .tex files without filtering by documentclass
+async function findAllTexFiles(sandbox: any, repoPath: string): Promise<string[]> {
+  const result = await sandbox.exec(`find ${repoPath} -name "*.tex" -type f`);
+  if (!result.success || !result.stdout.trim()) {
+    return [];
+  }
+
+  return result.stdout.trim().split('\n');
+}
+
 // Detect main document from list of candidates
 function selectMainDocument(texFiles: string[], repoName: string): string | null {
   if (texFiles.length === 0) return null;
@@ -377,39 +387,50 @@ async function handleLatexCompilation(
         return;
       }
 
-      // Find .tex files
-      const texFiles = await findTexFiles(sandbox, repoPath);
-
-      if (texFiles.length === 0) {
-        await updateGitHubComment(
-          repoFullName,
-          commentId,
-          '⚠️ No .tex files with \\documentclass found in repository',
-          env.GITHUB_TOKEN
-        );
-        return;
-      }
-
       // Select which file to compile
       let fileToCompile: string | null = null;
 
       if (targetFile) {
-        // User specified a file
+        // User specified a file - search in ALL .tex files, not just ones with \documentclass
+        const allTexFiles = await findAllTexFiles(sandbox, repoPath);
+        
+        if (allTexFiles.length === 0) {
+          await updateGitHubComment(
+            repoFullName,
+            commentId,
+            '⚠️ No .tex files found in repository',
+            env.GITHUB_TOKEN
+          );
+          return;
+        }
+
         const fullPath = `${repoPath}/${targetFile}`;
-        const found = texFiles.find(f => f === fullPath || f.endsWith(targetFile));
+        const found = allTexFiles.find(f => f === fullPath || f.endsWith(targetFile));
         if (found) {
           fileToCompile = found;
         } else {
           await updateGitHubComment(
             repoFullName,
             commentId,
-            `❌ Could not find specified file: ${targetFile}\n\nAvailable .tex files:\n${texFiles.map(f => `- ${f.replace(repoPath + '/', '')}`).join('\n')}`,
+            `❌ Could not find specified file: ${targetFile}\n\nAvailable .tex files:\n${allTexFiles.map(f => `- ${f.replace(repoPath + '/', '')}`).join('\n')}`,
             env.GITHUB_TOKEN
           );
           return;
         }
       } else {
-        // Auto-detect main document
+        // Auto-detect main document - only search files with \documentclass
+        const texFiles = await findTexFiles(sandbox, repoPath);
+        
+        if (texFiles.length === 0) {
+          await updateGitHubComment(
+            repoFullName,
+            commentId,
+            '⚠️ No .tex files with \\documentclass found in repository',
+            env.GITHUB_TOKEN
+          );
+          return;
+        }
+
         const repoName = repoFullName.split('/')[1];
         fileToCompile = selectMainDocument(texFiles, repoName);
       }
